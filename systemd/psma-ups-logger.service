@@ -15,6 +15,9 @@ RestartSec=10
 TimeoutStopSec=20
 StateDirectory=psma/ups
 StateDirectoryMode=0750
+# /run/psma-ups-logger, for the heartbeat file. Readable by all: it holds nothing but a time.
+RuntimeDirectory=psma-ups-logger
+RuntimeDirectoryMode=0755
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
