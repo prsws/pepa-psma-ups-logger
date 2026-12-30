@@ -11,13 +11,18 @@ import json
 import os
 import pathlib
 import shutil
+import socketserver
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATE = tempfile.mkdtemp(prefix="psma-test-")
+RUN = tempfile.mkdtemp(prefix="psma-test-run-")
 os.environ.update(
     STATE_DIR=STATE,
+    RUNTIME_DIRECTORY=RUN,
     UPS_NAME="testups",
     PG_DSN=os.environ.get("PSMA_TEST_DSN", "dbname=not_used"),
 )
@@ -28,12 +33,14 @@ _spec.loader.exec_module(lg)
 
 def tearDownModule():
     shutil.rmtree(STATE, ignore_errors=True)
+    shutil.rmtree(RUN, ignore_errors=True)
 
 
 class Clean(unittest.TestCase):
     def setUp(self):
-        for f in pathlib.Path(STATE).iterdir():
-            f.unlink()
+        for folder in (STATE, RUN):
+            for f in pathlib.Path(folder).iterdir():
+                f.unlink()
 
 
 class OnBattery(unittest.TestCase):
@@ -86,6 +93,111 @@ class TornLines(Clean):
         good, bad = lg.read_pending()
         self.assertEqual([r["event"] for r in good], ["a", "b"])
         self.assertEqual(len(bad), 3)
+
+
+class Nut(socketserver.ThreadingTCPServer):
+    """A stand-in NUT server that gives every caller the same reply."""
+    allow_reuse_address = daemon_threads = True
+
+    def __init__(self, reply):
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(reply)
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
+
+
+NO_UPS = b"ERR DRIVER-NOT-CONNECTED\n"
+ONE_UPS = b'BEGIN LIST VAR testups\nVAR testups ups.status "OL"\nEND LIST VAR testups\n'
+
+
+class Heartbeat(Clean):
+    """The real loop, for a few turns, with the waiting and Postgres taken out."""
+    OLD = 1_000_000  # a time long ago, put on the file after each turn
+
+    def setUp(self):
+        super().setUp()
+        self.file = pathlib.Path(RUN, "heartbeat")
+        self.said, self.stored = [], []
+
+    def turns(self, wanted=3, between=lambda n: None):
+        """Run the loop for `wanted` turns. For each one, whether the file moved before the wait."""
+        moved = []
+
+        def wait(_seconds, _t0):
+            moved.append(self.file.exists() and self.file.stat().st_mtime > self.OLD)
+            if self.file.exists():
+                os.utime(self.file, (self.OLD, self.OLD))
+            between(len(moved))
+            lg.RUNNING = len(moved) < wanted
+
+        def write(_store, records):
+            self.stored += records
+            return True
+
+        lg.RUNNING = True
+        with mock.patch.multiple(lg, _sleep=wait, boot_time=lg.now_utc, log=self.said.append), \
+                mock.patch.object(lg.Store, "write", write), mock.patch.object(lg.signal, "signal"):
+            lg.main()
+        return moved
+
+    def nut(self, reply):
+        server = Nut(reply)
+        self.addCleanup(server.close)
+        port = mock.patch.object(lg, "NUT_PORT", server.server_address[1])
+        port.start()
+        self.addCleanup(port.stop)
+        return server
+
+    def about_the_heartbeat(self):
+        return [line for line in self.said if "heartbeat" in line]
+
+    def test_it_moves_on_every_turn_when_a_ups_is_read(self):
+        self.nut(ONE_UPS)
+        self.assertEqual(self.turns(), [True] * 3)
+        self.assertEqual(self.file.read_bytes(), b"")  # its own time is the message
+        self.assertEqual(self.about_the_heartbeat(), [])
+
+    def test_it_moves_on_every_turn_while_nut_has_no_ups(self):
+        self.nut(NO_UPS)
+        self.assertEqual(self.turns(), [True] * 3)
+
+    def test_it_moves_on_every_turn_while_nut_is_down(self):
+        self.nut(NO_UPS).close()
+        self.assertEqual(self.turns(), [True] * 3)
+
+    def test_a_turn_that_does_not_finish_leaves_it_alone(self):
+        """Or a logger that crashes and is restarted every 10 s would look healthy."""
+        self.nut(ONE_UPS)
+        with mock.patch.object(lg, "save_state", side_effect=[None, OSError("disk full")]):
+            with self.assertRaises(OSError):
+                self.turns()
+        self.assertTrue([r for r in self.stored if r["kind"] == "reading"])
+        self.assertFalse(self.file.exists())
+
+    def test_a_folder_that_fails_does_not_stop_the_recording(self):
+        self.nut(ONE_UPS)
+        there, gone = pathlib.Path(RUN), pathlib.Path(RUN + "-gone")
+        there.rename(gone)
+        self.addCleanup(lambda: gone.exists() and gone.rename(there))
+        moved = self.turns(5, lambda n: gone.rename(there) if n == 3 else None)
+        self.assertEqual(moved, [False] * 3 + [True] * 2)
+        self.assertEqual(len([r for r in self.stored if r["kind"] == "reading"]), 5)
+        failed, back = self.about_the_heartbeat()  # once each, not on every turn
+        self.assertIn("No such file", failed)
+        self.assertIn("again", back)
+
+    def test_without_the_folder_it_says_so_once_and_records(self):
+        self.nut(ONE_UPS)
+        with mock.patch.object(lg, "HEARTBEAT_FILE", None):
+            self.assertEqual(self.turns(), [False] * 3)
+        self.assertEqual(len([r for r in self.stored if r["kind"] == "reading"]), 3)
+        self.assertEqual(len(self.about_the_heartbeat()), 1)
 
 
 @unittest.skipUnless(os.environ.get("PSMA_TEST_DSN"), "set PSMA_TEST_DSN to run the database test")

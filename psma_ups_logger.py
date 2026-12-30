@@ -21,10 +21,15 @@ database ignores a rec_id it already has, so a record sent twice is stored
 once. A line in pending.jsonl that cannot be read (for example, half-written
 when the power went out) is moved aside to pending-unreadable.jsonl instead
 of blocking every later write.
+
+At the end of every finished turn of the loop, with or without a UPS, the logger
+touches the file `heartbeat` in the folder systemd makes for it under /run. The
+file is empty: its own time says when the logger last finished a turn.
 """
 import datetime as dt
 import json
 import os
+import pathlib
 import signal
 import socket
 import sys
@@ -47,6 +52,10 @@ GAP_FACTOR = 3  # a silence longer than 3 mains intervals is a gap
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 PENDING_FILE = os.path.join(STATE_DIR, "pending.jsonl")
 UNREADABLE_FILE = os.path.join(STATE_DIR, "pending-unreadable.jsonl")
+
+# systemd sets RUNTIME_DIRECTORY when the unit has RuntimeDirectory=
+RUNTIME_DIR = os.environ.get("RUNTIME_DIRECTORY")
+HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "heartbeat") if RUNTIME_DIR else None
 
 FACT_KEYS = [
     "device.mfr", "device.model", "device.serial", "device.type",
@@ -229,6 +238,33 @@ def journal(rec):
     append_line(os.path.join(STATE_DIR, f"journal-{day}.jsonl"), rec)
 
 
+# ---------------------------------------------------------------- heartbeat
+
+class Heartbeat:
+    """Shows that the loop turns. A failure is logged once and never stops the recording."""
+
+    def __init__(self):
+        self.ok = True
+        if not HEARTBEAT_FILE:
+            log("no heartbeat: RUNTIME_DIRECTORY is not set")
+
+    def beat(self):
+        """Only for the end of a turn. At the start, a logger that crashes on every turn
+        and is restarted by systemd would look healthy."""
+        if not HEARTBEAT_FILE:
+            return
+        try:
+            pathlib.Path(HEARTBEAT_FILE).touch()
+        except OSError as e:
+            if self.ok:
+                log(f"heartbeat failed ({e}); recording goes on")
+            self.ok = False
+        else:
+            if not self.ok:
+                log("heartbeat works again")
+            self.ok = True
+
+
 # ---------------------------------------------------------------- Postgres
 
 class Store:
@@ -359,6 +395,7 @@ def main():
     save_state(state)
     log(f"started: ups={UPS} nut={NUT_HOST}:{NUT_PORT} state_dir={STATE_DIR}")
 
+    heartbeat = Heartbeat()
     nut_ok = True
     nut_down_since = None
     while RUNNING:
@@ -376,6 +413,7 @@ def main():
                 journal(ev)
                 store.write([ev])
                 log(f"NUT contact lost: {e}")
+            heartbeat.beat()
             _sleep(RETRY_NO_NUT, t0)
             continue
 
@@ -413,6 +451,7 @@ def main():
         state.update({"last_ts": iso(ts), "status": status, "facts": facts, "serial": serial})
         save_state(state)
 
+        heartbeat.beat()
         _sleep(INTERVAL_BATTERY if on_battery(status) else INTERVAL_MAINS, t0)
 
     # --- clean stop

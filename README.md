@@ -35,6 +35,24 @@ was recorded stays recorded. All timestamps are UTC.
   are never glued onto a broken one.
 - **Its own gaps.** At start-up it records how long it was silent and why.
 
+## Heartbeat
+
+The logger touches `/run/psma-ups-logger/heartbeat` at the end of every finished turn of
+its loop, also while NUT is down or has no UPS. The file is empty: its own time is the
+message, and any local user can read it.
+
+```sh
+stat -c '%y' /run/psma-ups-logger/heartbeat
+```
+
+- With the default settings a turn starts every 30 s on mains, every 5 s on battery, and
+  every 10 s while NUT or the UPS does not answer.
+- systemd removes the file when the service stops, so a missing file means that the logger
+  is not running, or has not finished its first turn.
+- A file that stops moving means that the loop is stuck. A Postgres that freezes without
+  closing the connection does that (see Known limits).
+- PSMA calls the logger silent after 3 minutes. Keep `INTERVAL_MAINS` well below that.
+
 ## Requirements
 
 - Linux with systemd (tested on Debian 13)
@@ -68,6 +86,18 @@ sudo systemctl enable --now psma-ups-logger
 journalctl -u psma-ups-logger -f          # expect "started: ups=..."
 ```
 
+## Upgrading from a version without the heartbeat
+
+Both files change: the unit makes the folder that the program writes in. From the new
+version's folder:
+
+```sh
+sudo install -m 644 psma_ups_logger.py /opt/psma/ups-logger/
+sudo install -m 644 systemd/psma-ups-logger.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart psma-ups-logger
+```
+
 ## Upgrading a database made before `rec_id`
 
 If your `psma` database was created from the first version of `schema.sql`, add the
@@ -92,6 +122,8 @@ database built from `schema.sql`.
 ## Known limits
 
 - One UPS per running copy.
+- If Postgres freezes without closing the connection, the logger waits for it and records
+  nothing, not even locally, until Postgres answers or the connection breaks.
 - The daily journal files are never deleted (a few MB a day). Retention is not
   decided yet.
 - A record that reads fine but that the database rejects for another reason would
